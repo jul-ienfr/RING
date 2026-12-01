@@ -1,0 +1,21 @@
+# Local installation values (entity ids resolved on the target Home Assistant)
+ha/site.yaml
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Home Assistant runtime artefacts, should never be committed
+*.db
+*.db-*
+*.log
+.storage/
+home-assistant.log

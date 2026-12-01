@@ -1,0 +1,135 @@
+# Ring Intercom — admin view
+#
+# Separate file from the resident view on purpose (T019, FR-011): the resident
+# dashboard is handed to residents and wall tablets, this one is not. A guest or
+# kiosk account that loads `intercom` gets no unlock control and no policy
+# controls; it never sees this file.
+#
+# Tasks: T019 (separate admin view), T020 (audit), T059/T060 (status).
+
+title: Intercom — administration
+
+views:
+  - title: Réglages
+    path: reglages
+    icon: mdi:tune
+    cards:
+      # ---------------------------------------------------------------------
+      # FR-019 / FR-018 — the kill switch, first and unmistakable.
+      # ---------------------------------------------------------------------
+      - type: entities
+        title: Ouverture automatique
+        entities:
+          - entity: input_boolean.auto_unlock_enabled
+            name: Ouverture automatique activée
+            secondary_info: last-changed
+          - entity: binary_sensor.auto_unlock_armed
+            name: État armé
+      - type: markdown
+        content: >-
+          Le commutateur ci-dessus est le **seul** moyen de suspendre
+          l'ouverture automatique. Il revient toujours à *désactivé* après un
+          redémarrage de Home Assistant, quel que soit son état précédent.
+
+      # ---------------------------------------------------------------------
+      # Policy inputs (FR-014, FR-020, FR-021).
+      # ---------------------------------------------------------------------
+      - type: entities
+        title: Politique
+        entities:
+          - entity: input_number.unlock_cooldown_seconds
+            name: Délai minimal entre deux ouvertures (s)
+          - entity: input_number.auto_unlock_delay_seconds
+            name: Délai avant ouverture automatique (s)
+          - entity: input_datetime.auto_unlock_window_start
+            name: Début de la plage
+          - entity: input_datetime.auto_unlock_window_end
+            name: Fin de la plage
+          - entity: input_text.auto_unlock_weekdays
+            name: Jours (mon,tue,…)
+      - type: markdown
+        content: >-
+          **Délai à 0 s** : le contrôle du délai disparaît, mais le garde-fou de
+          cooldown reste actif. Un délai à 0 signifie « ouvrir immédiatement »,
+          pas « ouvrir sans vérification ».
+
+          **Plage horaire** : début = fin signifie une plage de 24 heures.
+          Début après fin signifie que la plage traverse minuit (par exemple
+          22:00 → 06:00). Un champ de jours vide refuse **toutes** les
+          sonneries, jamais l'inverse.
+
+      # ---------------------------------------------------------------------
+      # Per-door state, read-only, to make FR-025 inspectable.
+      # ---------------------------------------------------------------------
+      - type: entities
+        title: État par porte
+        entities:
+          - entity: input_datetime.front_last_unlock_at
+            name: Dernière ouverture (porte d'entrée)
+          - entity: timer.front_unlock_cooldown
+            name: Cooldown (porte d'entrée)
+          - entity: timer.front_unlock_confirm_window
+            name: Fenêtre de confirmation
+
+      # ---------------------------------------------------------------------
+      # FR-027 / T060 — status view.
+      # ---------------------------------------------------------------------
+      - type: entities
+        title: Santé
+        entities:
+          - entity: «BATTERY»
+            name: Batterie de l'intercom
+          - entity: «SESSION»
+            name: Session média active
+          - entity: sensor.last_unlock_summary
+            name: Dernière tentative
+          - entity: input_text.last_unlock_record
+            name: Enregistrement brut
+
+  # =========================================================================
+  # T020 — audit view. Recorded attempts from the last 24 h.
+  #
+  # The `logbook` card shows the recorded entity. For a per-reason table the
+  # operator can use Developer Tools → Events → ring_intercom_unlock, or add
+  # the "Logbook" panel card filtered to input_text.last_unlock_record. The
+  # reason vocabulary is listed below so the raw event is readable on site.
+  # =========================================================================
+  - title: Journal
+    path: journal
+    icon: mdi:history
+    cards:
+      - type: markdown
+        content: >-
+          ### Journal des ouvertures — 24 dernières heures
+
+          Chaque tentative est un événement `ring_intercom_unlock` avec : date,
+          porte, source, résultat et motif. Les refus comptent autant que les
+          ouvertures : une porte qui ne s'ouvre pas doit pouvoir s'expliquer.
+      - type: logbook
+        title: Tentatives d'ouverture
+        hours_to_show: 24
+        entities:
+          - input_text.last_unlock_record
+          - input_datetime.front_last_unlock_at
+          - input_boolean.auto_unlock_enabled
+      - type: markdown
+        content: >-
+          **Motifs possibles**
+
+          | Motif | Signification |
+          |---|---|
+          | `disabled` | Ouverture automatique désactivée (état par défaut) |
+          | `outside_schedule` | Hors de la plage horaire ou du jour autorisé |
+          | `cooldown_active` | Trop tôt après la dernière ouverture |
+          | `confirmation_declined` | Confirmation annulée ou expirée |
+          | `precondition_lost` | Une condition a disparu pendant le délai |
+          | `button_failed` | L'appui sur le bouton a échoué (aucun nouvel essai) |
+          | `duplicate_collapsed` | Sonnerie en double pendant un délai en cours |
+          | `not_authorised` | Session non autorisée |
+      - type: markdown
+        content: >-
+          **Conservation.** Les enregistrements d'ouverture doivent être
+          conservés **30 jours** et survivre à un redémarrage (FR-013). Vérifiez
+          que `recorder:` dans `configuration.yaml` ne les exclut pas — c'est le
+          contrôle **Q-07** du quickstart, et il se vérifie, il ne se suppose
+          pas.

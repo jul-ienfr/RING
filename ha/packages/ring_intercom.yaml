@@ -1,0 +1,156 @@
+# Ring Intercom — guard policy surface: helpers, per-door state, derived status
+#
+# Contract : specs/001-ring-intercom-ha/contracts/ha-package.contract.md
+# Model    : specs/001-ring-intercom-ha/data-model.md
+# Tasks    : T006 (kill switch), T007 (policy inputs), T008 (per-door state),
+#            T059 (derived state)
+#
+# Load with:
+#   homeassistant:
+#     packages: !include_dir_named packages
+# The unlock scripts live in ha/scripts/unlock_guarded.yaml — see ha/README.md.
+#
+# No borrowed (Ring / vendor) entity is referenced in this file. Door entities are
+# resolved once, in ha/scripts/unlock_guarded.yaml (quickstart Q-03, Q-08).
+
+# ---------------------------------------------------------------------------
+# Kill switch and per-door run markers
+# ---------------------------------------------------------------------------
+
+input_boolean:
+  # FR-018 / FR-026 — the only guardrail whose failure is unrecoverable.
+  # research R1: a bare input_boolean *restores its previous state* across a
+  # restart. `initial: off` is what makes "off after every restart" true.
+  auto_unlock_enabled:
+    name: "Auto-unlock enabled"
+    icon: mdi:lock-open-check
+    initial: off
+
+  # Private. Set while an automatic unlock is in its pre-open delay so a
+  # duplicate ring inside the burst is recorded as duplicate_collapsed
+  # (FR-023, research R6) instead of being silently dropped by `mode: single`.
+  # `initial: off` so a restart mid-delay cannot leave the door wedged pending.
+  front_auto_pending:
+    name: "Front door auto-unlock pending"
+    icon: mdi:progress-clock
+    initial: off
+
+  # Confirmation arm (FR-010). The resident control arms this flag; only an
+  # armed flag reveals the confirm/cancel pair. A plain Lovelace button cannot
+  # ask for confirmation on its own, and pulling in a third-party card to get
+  # one would add a component for a UI affordance (Principle VII). This is the
+  # dependency-free equivalent.
+  front_unlock_confirm:
+    name: "Front door unlock awaiting confirmation"
+    icon: mdi:shield-alert-outline
+    initial: off
+
+# ---------------------------------------------------------------------------
+# Policy inputs (installation-wide — never carry a door key)
+# ---------------------------------------------------------------------------
+
+input_number:
+  # FR-014 — per door, default 30 s, range 0–120 s.
+  unlock_cooldown_seconds:
+    name: "Unlock cooldown"
+    min: 0
+    max: 120
+    step: 1
+    initial: 30
+    unit_of_measurement: "s"
+    mode: slider
+    icon: mdi:timer-sand
+
+  # FR-021 — default 0 s, maximum 30 s.
+  auto_unlock_delay_seconds:
+    name: "Auto-unlock pre-open delay"
+    min: 0
+    max: 30
+    step: 1
+    initial: 0
+    unit_of_measurement: "s"
+    mode: slider
+    icon: mdi:timer-outline
+
+input_datetime:
+  # FR-020 — start == end means a 24-hour window; start > end crosses midnight.
+  auto_unlock_window_start:
+    name: "Auto-unlock window start"
+    has_date: false
+    has_time: true
+
+  auto_unlock_window_end:
+    name: "Auto-unlock window end"
+    has_date: false
+    has_time: true
+
+  # Per-door cooldown authority (FR-025). Survives restart, which is what closes
+  # the gap left by a timer that expired while Home Assistant was down (R7).
+  front_last_unlock_at:
+    name: "Front door last unlock"
+    has_date: true
+    has_time: true
+
+input_text:
+  # FR-020 — comma-separated `mon`…`sun`. Empty or unparseable means NO days
+  # (fail closed), never "all days".
+  auto_unlock_weekdays:
+    name: "Auto-unlock weekdays"
+    max: 32
+    initial: "mon,tue,wed,thu,fri"
+
+  # Private. JSON record of the most recent attempt, written by
+  # script.ring_intercom_record. Read-only export below (FR-027).
+  last_unlock_record:
+    name: "Last unlock record (raw)"
+    max: 255
+
+# ---------------------------------------------------------------------------
+# Per-door cooldown timer
+# ---------------------------------------------------------------------------
+
+timer:
+  # Duration here is a placeholder; the effective duration is passed to
+  # timer.start at runtime from input_number.unlock_cooldown_seconds.
+  # `restore: true` keeps an in-flight cooldown across a restart; the timestamp
+  # above re-derives it when the timer expired while HA was offline.
+  front_unlock_cooldown:
+    name: "Front door unlock cooldown"
+    duration: "00:00:30"
+    restore: true
+
+  # How long a confirmation stays armed before it is treated as dismissed.
+  # Not restored: an arm that survived a restart would be a standing open-door
+  # invitation, which is exactly what the confirmation exists to prevent.
+  front_unlock_confirm_window:
+    name: "Front door confirmation window"
+    duration: "00:00:20"
+    restore: false
+
+# ---------------------------------------------------------------------------
+# Derived state (read-only exports — never used as policy inputs)
+# ---------------------------------------------------------------------------
+
+template:
+  - binary_sensor:
+      - name: "Auto-unlock armed"
+        unique_id: auto_unlock_armed
+        state: "{{ is_state('input_boolean.auto_unlock_enabled', 'on') }}"
+        icon: >-
+          {{ 'mdi:shield-lock' if is_state('input_boolean.auto_unlock_enabled', 'on')
+             else 'mdi:shield-lock-open-outline' }}
+
+  - sensor:
+      - name: "Last unlock summary"
+        unique_id: last_unlock_summary
+        icon: mdi:history
+        state: >-
+          {%- set raw = states('input_text.last_unlock_record') -%}
+          {%- if raw[:1] == '{' -%}
+            {%- set r = raw | from_json -%}
+            {{- r.outcome | default('unknown') -}}
+            {%- if r.reason %} ({{ r.reason }}){% endif -%}
+            {{- ' — ' ~ r.door | default('') ~ ' — ' ~ r.at | default('') -}}
+          {%- else -%}
+            none
+          {%- endif -%}

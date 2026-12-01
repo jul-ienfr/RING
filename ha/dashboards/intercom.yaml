@@ -1,0 +1,151 @@
+# Ring Intercom — resident view
+#
+# Contract : FR-009 (one control), FR-010 (confirmation), FR-011 (no unlock for
+#            guests — enforced by this file never being given to a guest user),
+#            FR-036 (data-exposure statement), FR-037 (one language),
+#            FR-038 (44x44 px, keyboard reachable, WCAG AA)
+# Tasks    : T017, T018, T019, T020
+#
+# Register as a dashboard (Settings → Dashboards → Add → YAML mode) with
+# `intercom` as the url path and this file as the config.
+#
+# One unlock control per door (FR-009): `script.unlock_request` arms the
+# confirmation. Nothing in this file calls `script.unlock_front` directly, and
+# nothing calls the Ring button at all — the dashboard cannot bypass the guard.
+#
+# The talk and video cards are added by T028 / T038 once the media component is
+# installed; they are marked below so the gap is visible, not silently absent.
+
+title: Intercom
+
+views:
+  # ===========================================================================
+  # Resident view
+  # ===========================================================================
+  - title: Intercom
+    path: intercom
+    icon: mdi:doorbell-video
+    # Wider gaps and tall buttons: this view is used on a wall tablet, at
+    # arm's length, sometimes with wet hands (FR-038).
+    type: masonry
+    cards:
+      # ---------------------------------------------------------------------
+      # Status strip — the three facts an operator must see in under 10 s
+      # (FR-027, SC-007).
+      # ---------------------------------------------------------------------
+      - type: entities
+        title: État du système
+        state_color: true
+        entities:
+          - entity: binary_sensor.auto_unlock_armed
+            name: Ouverture automatique armée
+          - entity: sensor.last_unlock_summary
+            name: Dernière tentative d'ouverture
+          - entity: timer.front_unlock_cooldown
+            name: Délai entre deux ouvertures
+          - entity: «BATTERY»
+            name: Batterie de l'intercom
+
+      # ---------------------------------------------------------------------
+      # THE unlock control (FR-009) — exactly one per door.
+      # ---------------------------------------------------------------------
+      - type: conditional
+        conditions:
+          - entity: input_boolean.front_unlock_confirm
+            state: "off"
+        card:
+          type: button
+          name: Ouvrir la porte
+          icon: mdi:lock-open-variant
+          icon_height: 48px
+          tap_action:
+            action: call-service
+            service: script.unlock_request
+            data:
+              door: front
+          # 48 px icon + default button padding keeps the touch target above
+          # 44x44 px (FR-038).
+          hold_action:
+            action: none
+
+      # Confirmation pair (FR-010). Only rendered while the request is armed,
+      # which is why a single button can carry a two-step flow without a
+      # third-party card.
+      - type: conditional
+        conditions:
+          - entity: input_boolean.front_unlock_confirm
+            state: "on"
+        card:
+          type: vertical-stack
+          cards:
+            - type: markdown
+              content: >-
+                **Confirmer l'ouverture de la porte ?**
+                Cette action est enregistrée avec votre identifiant.
+            - type: horizontal-stack
+              cards:
+                - type: button
+                  name: Confirmer
+                  icon: mdi:check-circle
+                  icon_height: 48px
+                  tap_action:
+                    action: call-service
+                    service: script.unlock_confirm
+                    data:
+                      door: front
+                - type: button
+                  name: Annuler
+                  icon: mdi:close-circle
+                  icon_height: 48px
+                  tap_action:
+                    action: call-service
+                    service: script.unlock_cancel
+                    data:
+                      door: front
+
+      # ---------------------------------------------------------------------
+      # Media — filled in by T028 (talk) and T038 (video).
+      #
+      # Talk (audio model, Path A), after installing the SysriX component and
+      # card at their pinned tags:
+      #
+      #   - type: custom:ring-sprechen-card
+      #     entity: camera.<intercom>_gegensprechen
+      #     gespraech_entity: binary_sensor.<intercom>_gespraech_aktiv
+      #     auto_answer: false
+      #
+      # Video (video model, Path B), after installing cmos486 at v0.6.0b4:
+      #
+      #   - type: custom:ring-intercom-video-card
+      #     entity: camera.<intercom>_live_view
+      #
+      # Both cards must NOT be given an `open_door_action`: the door is opened
+      # only by the guarded script above (Q-08). Leave that option unset.
+      # ---------------------------------------------------------------------
+
+      # ---------------------------------------------------------------------
+      # FR-036 — what a ring and a session expose, stated where the household
+      # will read it before deciding to enable auto-unlock.
+      # ---------------------------------------------------------------------
+      - type: markdown
+        content: >-
+          ### Données et confidentialité
+
+          **Ce qu'un coup de sonnette expose.** Chaque sonnerie et chaque
+          ouverture de porte est enregistrée dans l'historique de Home
+          Assistant : date, porte, source, résultat et motif. Ces
+          enregistrements sont conservés **30 jours** et ne contiennent ni
+          audio ni vidéo.
+
+          **Où passent l'audio et la vidéo.** Les composants média transmettent
+          le son et l'image via le **cloud Ring**. Aucun flux local n'est
+          possible. Ce projet n'enregistre **rien** : pas de capture
+          d'arrière-plan, pas d'archive. Seule une photo prise sur demande
+          explicite est conservée.
+
+          **Ce que cela implique pour l'ouverture automatique.** Si vous
+          l'activez, **toute personne qui sonne pendant la plage horaire est
+          admise**, sans que personne ne décide. C'est un risque accepté, pas un
+          risque mitigé : c'est pourquoi l'ouverture automatique est
+          **désactivée par défaut** et revient toujours à *désactivée* après un
+          redémarrage.

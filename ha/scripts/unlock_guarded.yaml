@@ -1,0 +1,537 @@
+# Ring Intercom — the ONLY code path that opens a door
+#
+# Contract : specs/001-ring-intercom-ha/contracts/ha-package.contract.md §Exported services
+# Model    : specs/001-ring-intercom-ha/data-model.md §Guard Policy
+# Tasks    : T009 (unlock_front), T010 (unlock_evaluate), T011 (unlock_auto),
+#            T012 (ring_intercom_unlock event), T013 (cooldown derivation)
+#
+# Load with:
+#   script: !include_dir_merge_named scripts
+#
+# ---------------------------------------------------------------------------
+# INSTALL-TIME SUBSTITUTION — resolve once, here and nowhere else (Q-03)
+# ---------------------------------------------------------------------------
+#   <DOOR_KEY>    front
+#   <DOOR_BUTTON> the intercom's door `button` entity, read from the registry
+#                 (Developer Tools → States). The literal is written ONCE, in
+#                 script.unlock_front below — nowhere else.
+#
+# The button literal appears exactly once in this repository (Q-08). If the
+# pressed button does not exist, check_config fails loudly (FR-031) — that is
+# the intended behaviour, not an inconvenience.
+# ---------------------------------------------------------------------------
+
+script:
+  # -------------------------------------------------------------------------
+  # Private: one attempt → one event + one durable record.
+  # -------------------------------------------------------------------------
+  ring_intercom_record:
+    alias: "Ring intercom — record unlock attempt"
+    description: >-
+      Fires ring_intercom_unlock (FR-012) and stores the same fields on
+      input_text.last_unlock_record so the status view can read the most recent
+      attempt without log inspection (FR-027).
+    mode: parallel
+    max: 50
+    fields:
+      door:
+        description: "Door key"
+        default: "front"
+      source:
+        description: "manual | auto | cascade"
+        default: "manual"
+      outcome:
+        description: "performed | refused | failed | abandoned"
+        default: "refused"
+      reason:
+        description: "Reason vocabulary from data-model.md; empty when performed"
+        default: ""
+      actor:
+        description: "HA user id when a person triggered it; empty for automatic"
+        default: ""
+    sequence:
+      - variables:
+          attempt:
+            at: "{{ now().isoformat(timespec='seconds') }}"
+            door: "{{ door | default('front', true) }}"
+            source: "{{ source | default('manual', true) }}"
+            actor: "{{ actor | default('', true) }}"
+            outcome: "{{ outcome | default('refused', true) }}"
+            reason: "{{ reason | default('', true) }}"
+      - event: ring_intercom_unlock
+        event_data:
+          at: "{{ attempt.at }}"
+          door: "{{ attempt.door }}"
+          source: "{{ attempt.source }}"
+          actor: "{{ attempt.actor }}"
+          outcome: "{{ attempt.outcome }}"
+          reason: "{{ attempt.reason }}"
+      - service: input_text.set_value
+        target:
+          entity_id: input_text.last_unlock_record
+        data:
+          value: "{{ attempt | to_json }}"
+
+  # -------------------------------------------------------------------------
+  # Confirmation, step 1 (FR-010). The resident control arms this; the door
+  # does not open here. An armed flag reveals the confirm/cancel pair and
+  # expires on its own, so a forgotten confirmation cannot open a door later.
+  # -------------------------------------------------------------------------
+  unlock_request:
+    alias: "Ring intercom — request front door unlock"
+    description: >-
+      First press: arms the confirmation and starts its window. Calls nothing
+      that can open a door.
+    mode: single
+    fields:
+      door:
+        description: "Door key"
+        default: "front"
+    sequence:
+      - variables:
+          door_key: "{{ door | default('front', true) }}"
+      - service: input_boolean.turn_on
+        target:
+          entity_id: "input_boolean.{{ door_key }}_unlock_confirm"
+      - service: timer.start
+        target:
+          entity_id: "timer.{{ door_key }}_unlock_confirm_window"
+
+  # -------------------------------------------------------------------------
+  # Confirmation, step 2a (FR-010). Dismissal is a refusal and is recorded —
+  # recorded here rather than by calling unlock_front, so the reason is always
+  # confirmation_declined and never masked by a cooldown (U3-2).
+  # -------------------------------------------------------------------------
+  unlock_cancel:
+    alias: "Ring intercom — dismiss front door unlock"
+    description: >-
+      Cancel: disarms and records confirmation_declined. No door is touched.
+    mode: single
+    fields:
+      door:
+        description: "Door key"
+        default: "front"
+    sequence:
+      - variables:
+          door_key: "{{ door | default('front', true) }}"
+      - service: input_boolean.turn_off
+        target:
+          entity_id: "input_boolean.{{ door_key }}_unlock_confirm"
+      - service: timer.cancel
+        target:
+          entity_id: "timer.{{ door_key }}_unlock_confirm_window"
+      - service: script.ring_intercom_record
+        data:
+          door: "{{ door_key }}"
+          source: "manual"
+          actor: "{{ context.user_id | default('', true) }}"
+          outcome: "refused"
+          reason: "confirmation_declined"
+
+  # -------------------------------------------------------------------------
+  # Confirmation, step 2b (FR-010). Read the arm *before* we disarm, so the
+  # check is not always false. Disarm first, then decide: a double press cannot
+  # open twice.
+  # -------------------------------------------------------------------------
+  unlock_confirm:
+    alias: "Ring intercom — confirm front door unlock"
+    description: >-
+      Confirm: performs the unlock through script.unlock_front. Records a
+      refusal if the confirmation window has already expired.
+    mode: single
+    fields:
+      door:
+        description: "Door key"
+        default: "front"
+    sequence:
+      - variables:
+          door_key: "{{ door | default('front', true) }}"
+          confirm_e: "input_boolean.{{ door | default('front', true) }}_unlock_confirm"
+          armed: "{{ is_state(confirm_e, 'on') }}"
+      - service: input_boolean.turn_off
+        target:
+          entity_id: "{{ confirm_e }}"
+      - service: timer.cancel
+        target:
+          entity_id: "timer.{{ door_key }}_unlock_confirm_window"
+      - if:
+          - condition: template
+            value_template: "{{ armed }}"
+        then:
+          - service: script.unlock_front
+            data:
+              source: "manual"
+              confirmed: true
+        else:
+          - service: script.ring_intercom_record
+            data:
+              door: "{{ door_key }}"
+              source: "manual"
+              actor: "{{ context.user_id | default('', true) }}"
+              outcome: "refused"
+              reason: "confirmation_declined"
+
+  # -------------------------------------------------------------------------
+  # Private: one ring → one `ring_intercom_ring` event.
+  #
+  # A ring is not an unlock attempt, so it does not use the Unlock Attempt
+  # record or its reason vocabulary (FR-012). It gets its own event so the
+  # history can show a ring that nobody answered (FR-029, SC-008).
+  # -------------------------------------------------------------------------
+  ring_intercom_record_ring:
+    alias: "Ring intercom — record ring"
+    description: >-
+      Fires ring_intercom_ring with the door, the Ring event_type and whether
+      the ring was answered. Called by the ring automation and by the
+      answered-ring automation.
+    mode: parallel
+    max: 20
+    fields:
+      door:
+        description: "Door key"
+        default: "front"
+      event_type:
+        description: "The Ring event_type that triggered the record"
+        default: ""
+      answered:
+        description: "true when this record marks the ring as answered"
+        default: false
+    sequence:
+      - variables:
+          ring:
+            at: "{{ now().isoformat(timespec='seconds') }}"
+            door: "{{ door | default('front', true) }}"
+            event_type: "{{ event_type | default('', true) }}"
+            answered: "{{ (answered | default(false, true) | string | lower) == 'true' }}"
+      - event: ring_intercom_ring
+        event_data:
+          at: "{{ ring.at }}"
+          door: "{{ ring.door }}"
+          event_type: "{{ ring.event_type }}"
+          answered: "{{ ring.answered }}"
+
+  # -------------------------------------------------------------------------
+  # Guard policy — a pure function. Returns {"reason": "ok"} or {"reason": <code>}.
+  # Evaluation order is fixed by data-model.md: disabled first (FR-026).
+  #
+  #   mode: auto    disabled -> outside_schedule -> cooldown_active
+  #   mode: manual  cooldown_active            (FR-015; the kill switch governs
+  #                                             automatic opening only, so a
+  #                                             manual unlock still works with
+  #                                             auto-unlock off — the default)
+  #
+  # precondition_lost is decided by unlock_front, which is the only place that
+  # holds the button id (Q-08).
+  # -------------------------------------------------------------------------
+  unlock_evaluate:
+    alias: "Ring intercom — evaluate guard policy"
+    description: >-
+      Returns {"reason": "ok"} when the policy permits an unlock, otherwise
+      {"reason": "disabled" | "outside_schedule" | "cooldown_active"}.
+    mode: parallel
+    max: 20
+    fields:
+      door:
+        description: "Door key"
+        default: "front"
+      mode:
+        description: "auto | manual"
+        default: "auto"
+    sequence:
+      - variables:
+          guard:
+            reason: >-
+              {%- set key = door | default('front', true) -%}
+              {%- set timer_e = 'timer.' ~ key ~ '_unlock_cooldown' -%}
+              {%- set last_e = 'input_datetime.' ~ key ~ '_last_unlock_at' -%}
+              {%- set enabled = is_state('input_boolean.auto_unlock_enabled', 'on') -%}
+              {%- set cooldown = states('input_number.unlock_cooldown_seconds') | int(0) -%}
+              {%- set last_ts = as_timestamp(states(last_e), 0) | float(0) -%}
+              {#- R5/R7: last = max(timer_restore_point, last_unlock_at). A timer
+                  restored after a restart carries its original finish time in
+                  finishes_at, which is earlier than now() for an expired timer,
+                  so it re-blocks exactly the window that would otherwise be lost.
+                  An active, non-restored timer has no finishes_at and already
+                  blocks the `cooldown_active` check below. -#}
+              {%- set restore_ts = as_timestamp(
+                    state_attr(timer_e, 'finishes_at'), 0) | float(0) -%}
+              {%- set restore_ts = restore_ts if restore_ts > 0 and restore_ts <= as_timestamp(now()) else 0 -%}
+              {%- set last_effective = [last_ts, restore_ts] | max -%}
+              {%- set elapsed = as_timestamp(now()) - last_effective -%}
+              {%- set cooldown_active = is_state(timer_e, 'active')
+                    or (cooldown > 0 and elapsed < cooldown) -%}
+              {%- set raw = states('input_text.auto_unlock_weekdays') | lower | replace(' ', '') -%}
+              {%- set parts = raw.split(',') -%}
+              {%- set start = states('input_datetime.auto_unlock_window_start') -%}
+              {%- set end = states('input_datetime.auto_unlock_window_end') -%}
+              {%- set valid = start | length == 8 and end | length == 8
+                    and start[2] == ':' and start[5] == ':'
+                    and end[2] == ':' and end[5] == ':' -%}
+              {%- set t = now().strftime('%H:%M:%S') -%}
+              {%- set today = now().strftime('%a') | lower -%}
+              {%- set yday = (now() - timedelta(days=1)).strftime('%a') | lower -%}
+              {%- set today_ok = today in parts -%}
+              {%- set yday_ok = yday in parts -%}
+              {%- if not valid -%}
+                {%- set in_window = false -%}
+              {%- elif start == end -%}
+                {#- start == end is a 24-hour window (contract) -#}
+                {%- set in_window = today_ok -%}
+              {%- elif start < end -%}
+                {%- set in_window = today_ok and start <= t and t < end -%}
+              {%- else -%}
+                {#- crosses midnight: before `end` belongs to the start day -#}
+                {%- set in_window = (today_ok and t >= start)
+                      or (yday_ok and t < end) -%}
+              {%- endif -%}
+              {%- if mode | default('auto', true) != 'auto' -%}
+                {%- set reason = 'cooldown_active' if cooldown_active else 'ok' -%}
+              {%- elif not enabled -%}
+                {%- set reason = 'disabled' -%}
+              {%- elif not in_window -%}
+                {%- set reason = 'outside_schedule' -%}
+              {%- elif cooldown_active -%}
+                {%- set reason = 'cooldown_active' -%}
+              {%- else -%}
+                {%- set reason = 'ok' -%}
+              {%- endif -%}
+              {{- reason -}}
+      - stop: "guard policy evaluated"
+        response_variable: guard
+
+  # -------------------------------------------------------------------------
+  # The single unlock entry point. Contract steps 1–6.
+  # -------------------------------------------------------------------------
+  unlock_front:
+    alias: "Ring intercom — front door unlock (guarded)"
+    mode: queued
+    max: 10
+    fields:
+      source:
+        description: "manual | auto | cascade"
+        default: "manual"
+      confirmed:
+        description: "true only when the operator confirmed the manual control"
+        default: false
+    sequence:
+      - variables:
+          door_key: "front"
+          door_button: "«DOOR_BUTTON»"
+          call_source: "{{ source | default('manual', true) }}"
+          # Home Assistant parses a template result back to a native type, so
+          # this renders as the boolean True/False — never compare it to the
+          # string 'true'. Accepts true/yes/on/1 in any case.
+          call_confirmed: >-
+            {{ (confirmed | default(false, true) | string | lower) in ['true', 'yes', 'on', '1'] }}
+          call_actor: "{{ context.user_id | default('', true) }}"
+
+      # 1–2. Evaluate, and record the refusal before stopping (FR-012, FR-024).
+      - service: script.unlock_evaluate
+        data:
+          door: "{{ door_key }}"
+          mode: "{{ 'auto' if call_source == 'auto' else 'manual' }}"
+        response_variable: guard
+      - if:
+          - condition: template
+            value_template: "{{ guard.reason | default('cooldown_active') != 'ok' }}"
+        then:
+          - service: script.ring_intercom_record
+            data:
+              door: "{{ door_key }}"
+              source: "{{ call_source }}"
+              actor: "{{ call_actor }}"
+              outcome: "refused"
+              reason: "{{ guard.reason | default('cooldown_active') }}"
+          - stop: "refused: {{ guard.reason | default('cooldown_active') }}"
+
+      # 3. A dismissed confirmation is a refusal, and it is recorded (FR-010).
+      #    Compared as a string on purpose: `not 'false'` is true in Jinja.
+      - if:
+          - condition: template
+            value_template: "{{ call_source == 'manual' and not call_confirmed }}"
+        then:
+          - service: script.ring_intercom_record
+            data:
+              door: "{{ door_key }}"
+              source: "{{ call_source }}"
+              actor: "{{ call_actor }}"
+              outcome: "refused"
+              reason: "confirmation_declined"
+          - stop: "confirmation declined"
+
+      # Precondition: the button must be reachable before anything is pressed.
+      # `unknown` is NOT a failure here: a Ring `button` entity that has never
+      # been pressed legitimately reads `unknown`, and treating it as
+      # unavailable would make the very first unlock of a fresh install
+      # impossible. Only `unavailable` (the integration is down) and `none`
+      # (the entity does not exist: Q-03 was skipped) are hard preconditions.
+      - if:
+          - condition: template
+            value_template: >-
+              {{ states(door_button) in ['unavailable', 'none'] }}
+        then:
+          - service: script.ring_intercom_record
+            data:
+              door: "{{ door_key }}"
+              source: "{{ call_source }}"
+              actor: "{{ call_actor }}"
+              outcome: "refused"
+              reason: "precondition_lost"
+          - stop: "precondition lost: door button unavailable"
+
+      # 4. Press. No retry on failure (FR-016). `continue_on_error` lets the
+      #    failure branch below run and record it instead of aborting silently.
+      - service: button.press
+        target:
+          entity_id: "{{ door_button }}"
+        continue_on_error: true
+
+      # 5a. Verify the press did not take the entity down with it.
+      # Ring exposes no acknowledgement for button.press: a press that
+      # succeeded upstream but never reached the device looks identical to one
+      # that worked. An entity that went `unavailable` is the only failure we
+      # can observe, so it is the only one recorded as button_failed. See
+      # ha/README.md, assumption A2 — the residual risk is stated there.
+      - if:
+          - condition: template
+            value_template: >-
+              {{ states(door_button) in ['unavailable', 'none'] }}
+        then:
+          - service: script.ring_intercom_record
+            data:
+              door: "{{ door_key }}"
+              source: "{{ call_source }}"
+              actor: "{{ call_actor }}"
+              outcome: "failed"
+              reason: "button_failed"
+          - stop: "button press failed"
+
+      # 5b. Arm the cooldown authority FIRST, then the timer, then record.
+      # last_unlock_at is the authority (R7): a timer that fails to start
+      # cannot leave the door unlocked-and-unguarded (legacy finding B5).
+      - service: input_datetime.set_datetime
+        target:
+          entity_id: "input_datetime.{{ door_key }}_last_unlock_at"
+        data:
+          datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}"
+      - variables:
+          cooldown_seconds: >-
+            {{ [states('input_number.unlock_cooldown_seconds') | int(0), 120] | min }}
+      - if:
+          - condition: template
+            value_template: "{{ cooldown_seconds | int(0) > 0 }}"
+        then:
+          - service: timer.start
+            target:
+              entity_id: "timer.{{ door_key }}_unlock_cooldown"
+            data:
+              duration: "{{ cooldown_seconds | int(0) }}"
+      - service: script.ring_intercom_record
+        data:
+          door: "{{ door_key }}"
+          source: "{{ call_source }}"
+          actor: "{{ call_actor }}"
+          outcome: "performed"
+          reason: ""
+
+  # -------------------------------------------------------------------------
+  # Automatic unlock. Contract steps 1–4; the re-evaluation after the delay is
+  # mandatory (FR-022) and every refusal is recorded with its reason (FR-024).
+  # -------------------------------------------------------------------------
+  unlock_auto:
+    alias: "Ring intercom — automatic unlock (guarded)"
+    description: >-
+      Called by the per-door ring automation. Collapses a duplicate burst inside
+      the pre-open delay (FR-023) and never re-uses a decision taken before the
+      delay elapsed.
+    mode: parallel
+    max: 5
+    fields:
+      door:
+        description: "Door key"
+        default: "front"
+    sequence:
+      - variables:
+          door_key: "{{ door | default('front', true) }}"
+          pending: "input_boolean.{{ door | default('front', true) }}_auto_pending"
+          call_actor: "{{ context.user_id | default('', true) }}"
+
+      # FR-023 — a ring arriving while a delay is running is collapsed and
+      # recorded. The automation must be `mode: parallel` for this branch to be
+      # reachable at all (research R6).
+      - if:
+          - condition: template
+            value_template: "{{ is_state(pending, 'on') }}"
+        then:
+          - service: script.ring_intercom_record
+            data:
+              door: "{{ door_key }}"
+              source: "auto"
+              actor: "{{ call_actor }}"
+              outcome: "refused"
+              reason: "duplicate_collapsed"
+          - stop: "duplicate ring collapsed"
+
+      - service: input_boolean.turn_on
+        target:
+          entity_id: "{{ pending }}"
+
+      # 1. Arrival decision.
+      - service: script.unlock_evaluate
+        data:
+          door: "{{ door_key }}"
+          mode: "auto"
+        response_variable: guard
+      - if:
+          - condition: template
+            value_template: "{{ guard.reason | default('disabled') != 'ok' }}"
+        then:
+          - service: script.ring_intercom_record
+            data:
+              door: "{{ door_key }}"
+              source: "auto"
+              actor: "{{ call_actor }}"
+              outcome: "refused"
+              reason: "{{ guard.reason | default('disabled') }}"
+          - service: input_boolean.turn_off
+            target:
+              entity_id: "{{ pending }}"
+          - stop: "refused: {{ guard.reason | default('disabled') }}"
+
+      # 2. Pre-open delay — the only `delay:` in this repository (Q-09).
+      - delay:
+          seconds: >-
+            {{ [[states('input_number.auto_unlock_delay_seconds') | int(0), 0] | max, 30] | min }}
+        continue_on_error: true
+
+      # 3. Mandatory re-evaluation. Any refusal after the delay is recorded as
+      #    abandoned/precondition_lost (FR-022, data-model.md).
+      - service: script.unlock_evaluate
+        data:
+          door: "{{ door_key }}"
+          mode: "auto"
+        response_variable: recheck
+      - if:
+          - condition: template
+            value_template: "{{ recheck.reason | default('disabled') != 'ok' }}"
+        then:
+          - service: script.ring_intercom_record
+            data:
+              door: "{{ door_key }}"
+              source: "auto"
+              actor: "{{ call_actor }}"
+              outcome: "abandoned"
+              reason: "precondition_lost"
+          - service: input_boolean.turn_off
+            target:
+              entity_id: "{{ pending }}"
+          - stop: "abandoned after delay: {{ recheck.reason | default('disabled') }}"
+
+      # 4. Delegate — the only path that opens a door.
+      - service: script.unlock_front
+        data:
+          source: "auto"
+        continue_on_error: true
+      - service: input_boolean.turn_off
+        target:
+          entity_id: "{{ pending }}"

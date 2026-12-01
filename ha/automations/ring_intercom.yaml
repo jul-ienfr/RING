@@ -1,0 +1,232 @@
+# Ring Intercom — automations
+#
+# Contract : specs/001-ring-intercom-ha/contracts/ha-package.contract.md §Exported automations
+# Tasks    : T042 (ring), T043 (record even when disabled), T061 (health)
+#
+# Load with:
+#   automation: !include_dir_merge_list automations
+#
+# No `delay:` appears in this file. Every delay lives in script.unlock_auto,
+# which re-evaluates the policy afterwards (Q-09, FR-022).
+#
+# ---------------------------------------------------------------------------
+# INSTALL-TIME SUBSTITUTIONS — resolve once (Q-03), then record in quickstart.md
+# ---------------------------------------------------------------------------
+#   <RING_EVENT>   event.<intercom>_ding        # Ring ring event entity
+#   <BATTERY>      sensor.<intercom>_battery    # device class battery
+#   <SESSION>      binary_sensor.<intercom>_live_session   # Path B
+#                  binary_sensor.<intercom>_gespraech_aktiv # Path A
+# ---------------------------------------------------------------------------
+
+automation:
+  # -------------------------------------------------------------------------
+  # T042 / T043 — the ring trigger.
+  #
+  # Triggered on the `event` entity's `event_type`, never on a state
+  # transition (research R3/R4): an event entity has no `on` state, and a
+  # second ring while the entity is unchanged would be dropped by a state
+  # trigger.
+  #
+  # `mode: parallel` is required, not cosmetic: `single` would silently discard
+  # a duplicate ring arriving during the delay, which is the audit gap the
+  # legacy package shipped (research R6). The script records the collapse.
+  # -------------------------------------------------------------------------
+  - alias: "Ring intercom — front door ring"
+    id: ring_intercom_ring_front
+    description: >-
+      Records every ring, then delegates the automatic-unlock decision to
+      script.unlock_auto. The ring is recorded whether or not auto-unlock is
+      enabled (FR-029, SC-008).
+    mode: parallel
+    max: 10
+    trigger:
+      # A `state` trigger on an `event` entity fires on every event the entity
+      # records, including two identical consecutive rings — the entity's state
+      # is its last timestamp, which always changes (R4). The event_type filter
+      # lives in `condition`, so a second ring in a burst is still seen and can
+      # be recorded as `duplicate_collapsed` rather than dropped (R6).
+      - platform: state
+        entity_id: «RING_EVENT»
+    condition:
+      # A `ding`-family event type is a visitor ringing. The integration emits
+      # other event types (motion, door opened) on the same entity.
+      - condition: template
+        value_template: >-
+          {%- set kind = (trigger.to_state.attributes.event_type | default('', true)) | lower -%}
+          {{ 'ding' in kind or 'ring' in kind or 'intercom' in kind }}
+    action:
+      # 1. Record the ring itself, unconditionally. This is what makes SC-008
+      #    ("no ring is silently lost") checkable.
+      - service: script.ring_intercom_record_ring
+        data:
+          door: "front"
+          event_type: "{{ trigger.to_state.attributes.event_type | default('', true) }}"
+          answered: false
+
+      # 2. Notify when auto-unlock is off, so the household still learns about
+      #    the visitor (US4 scenario 1: "the ring is recorded as disabled").
+      - if:
+          - condition: state
+            entity_id: input_boolean.auto_unlock_enabled
+            state: "off"
+        then:
+          - service: notify.persistent_notification
+            data:
+              title: "Ring intercom — visitor"
+              message: >-
+                Someone rang the front door at {{ now().strftime('%H:%M') }}.
+                Auto-unlock is off: open the door yourself if you want to.
+
+      # 3. Delegate the decision. Refusals, collapses and abandonments are all
+      #    recorded inside the script, with their own reason.
+      - service: script.unlock_auto
+        data:
+          door: "front"
+        continue_on_error: true
+
+  # -------------------------------------------------------------------------
+  # FR-029 — distinguish an answered ring from an unanswered one.
+  # -------------------------------------------------------------------------
+  - alias: "Ring intercom — ring answered"
+    id: ring_intercom_ring_front_answered
+    description: >-
+      Records that the last ring was picked up, so the history distinguishes an
+      answered ring from one nobody answered (FR-029).
+    mode: single
+    trigger:
+      - platform: state
+        entity_id: «SESSION»
+        from: "off"
+        to: "on"
+    action:
+      - service: script.ring_intercom_record_ring
+        data:
+          door: "front"
+          event_type: "answered"
+          answered: true
+
+  # -------------------------------------------------------------------------
+  # T061 / FR-028 — health check, every 15 minutes.
+  #
+  # Alerts on: Ring credentials invalid, intercom battery low, media stack
+  # unreachable. Each condition is independent so the message names the cause.
+  # -------------------------------------------------------------------------
+  - alias: "Ring intercom — health check"
+    id: ring_intercom_health
+    description: >-
+      Every 15 minutes, alerts the operator when the Ring credential fails, the
+      intercom battery is low, or the media component is unreachable.
+    mode: single
+    trigger:
+      - platform: time_pattern
+        minutes: "/15"
+    variables:
+      credential_ok: >-
+        {{ states('«BATTERY»') not in ['unavailable', 'unknown', 'none'] }}
+      battery_level: >-
+        {{ states('«BATTERY»') | float(-1) }}
+      battery_low: >-
+        {{ battery_level >= 0 and battery_level <= 20 }}
+      media_up: >-
+        {{ states('«SESSION»') not in ['unavailable', 'unknown'] }}
+    condition:
+      - condition: or
+        conditions:
+          - condition: template
+            value_template: "{{ not credential_ok }}"
+          - condition: template
+            value_template: "{{ battery_low }}"
+          - condition: template
+            value_template: "{{ not media_up }}"
+    action:
+      - service: notify.persistent_notification
+        data:
+          title: "Ring intercom — health warning"
+          message: >-
+            {%- set issues = [] -%}
+            {%- if not credential_ok -%}
+              {%- set issues = issues + ['The Ring integration is not reporting (credentials
+              may be revoked or the cloud unreachable).'] -%}
+            {%- endif -%}
+            {%- if battery_low -%}
+              {%- set issues = issues + ['Intercom battery at ' ~ (battery_level | round(0)) ~ '%.'] -%}
+            {%- endif -%}
+            {%- if not media_up -%}
+              {%- set issues = issues + ['The media component is unreachable; talk and video
+              will not work.'] -%}
+            {%- endif -%}
+            {{ issues | join(' ') }}
+            Unlock remains available through the dashboard.
+
+  # -------------------------------------------------------------------------
+  # FR-012 — the dashboard reads the audit trail from the recorder, not from a
+  # log. Every `ring_intercom_unlock` event is mirrored onto a recorded entity
+  # so the 24 h view can query the recorder (FR-012, FR-013).
+  #
+  # It deliberately does NOT touch `input_datetime.front_last_unlock_at`: that
+  # entity is the cooldown authority, and writing it for a refused attempt
+  # would let a burst of refusals extend a cooldown forever.
+  # -------------------------------------------------------------------------
+  - alias: "Ring intercom — mirror unlock event to the recorder"
+    id: ring_intercom_audit_mirror
+    description: >-
+      Stores the most recent ring_intercom_unlock payload on a recorded entity
+      so the audit view can read it without parsing logs.
+    mode: parallel
+    max: 50
+    trigger:
+      - platform: event
+        event_type: ring_intercom_unlock
+    action:
+      - service: input_text.set_value
+        target:
+          entity_id: input_text.last_unlock_record
+        data:
+          value: "{{ trigger.event.data | to_json }}"
+
+  # -------------------------------------------------------------------------
+  # FR-010 — the confirmation window expired without a decision. Disarm it and
+  # record the refusal, so a forgotten confirmation cannot open a door later.
+  # -------------------------------------------------------------------------
+  - alias: "Ring intercom — confirmation expired"
+    id: ring_intercom_confirm_expired
+    description: Disarms an unconfirmed unlock when its window runs out.
+    mode: single
+    trigger:
+      - platform: state
+        entity_id: timer.front_unlock_confirm_window
+        to: "idle"
+    condition:
+      - condition: state
+        entity_id: input_boolean.front_unlock_confirm
+        state: "on"
+    action:
+      - service: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.front_unlock_confirm
+      - service: script.ring_intercom_record
+        data:
+          door: "front"
+          source: "manual"
+          actor: ""
+          outcome: "refused"
+          reason: "confirmation_declined"
+
+  # -------------------------------------------------------------------------
+  # FR-019 — the kill switch is visible in the audit trail. Changing it fires a
+  # dedicated event rather than an unlock record: flipping a switch is not an
+  # attempt to open a door, and must not appear as one.
+  # -------------------------------------------------------------------------
+  - alias: "Ring intercom — kill switch changed"
+    id: ring_intercom_kill_switch_changed
+    description: Fires ring_intercom_kill_switch on every change of the auto-unlock switch.
+    mode: queued
+    trigger:
+      - platform: state
+        entity_id: input_boolean.auto_unlock_enabled
+    action:
+      - event: ring_intercom_kill_switch
+        event_data:
+          at: "{{ now().isoformat(timespec='seconds') }}"
+          state: "{{ trigger.to_state.state }}"
+          actor: "{{ trigger.to_state.context.user_id | default('', true) }}"
