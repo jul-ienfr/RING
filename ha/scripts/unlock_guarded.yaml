@@ -353,6 +353,12 @@ unlock_front:
     logement_id:
       description: "LCD home code calling this door (log1, log2…) — audit only"
       default: ""
+    logement:
+      description: "Alias de logement_id, nom employé par l'intégration LCD"
+      default: ""
+    confirme:
+      description: "Alias de confirmed, nom employé par l'intégration LCD"
+      default: false
     site_code:
       description: "LCD site code, for the outbound webhook — empty disables it"
       default: ""
@@ -365,17 +371,25 @@ unlock_front:
   sequence:
     - variables:
         door_key: "{{ porte | default('front', true) }}"
-        call_logement: "{{ logement_id | default('', true) }}"
+        call_logement: >-
+          {{ logement_id | default('', true) or logement | default('', true) }}
         # Constante d'installation (Q-03) : le seul endroit où le bouton est
         # écrit. Une vraie installation remplace cette valeur par son bouton
         # Ring ; Home Assistant refuse un entity_id qui n'en est pas un.
         door_button: "button.front_door_open"
-        call_source: "{{ source | default('manual', true) }}"
+        # Le script reçoit « manuel » (LCD) ou « manual » (interne). Normaliser
+        # en « manual » : la condition de confirmation compare à cette valeur,
+        # et « manuel » la rendait toujours fausse — le refus sans confirmation
+        # ne s'exécutait donc jamais.
+        call_source: >-
+          {{ 'auto' if source | default('manual', true) in ['automation', 'auto']
+             else 'manual' }}
         # Home Assistant parses a template result back to a native type, so
         # this renders as the boolean True/False — never compare it to the
         # string 'true'. Accepts true/yes/on/1 in any case.
         call_confirmed: >-
-          {{ (confirmed | default(false, true) | string | lower) in ['true', 'yes', 'on', '1'] }}
+          {{ (confirmed | default(false, true) | string | lower) in ['true', 'yes', 'on', '1']
+             or (confirme | default(false, true) | string | lower) in ['true', 'yes', 'on', '1'] }}
         call_actor: "{{ context.user_id | default('', true) }}"
 
     # 1–2. Evaluate, and record the refusal before stopping (FR-012, FR-024).
@@ -396,7 +410,12 @@ unlock_front:
             actor: "{{ call_actor }}"
             outcome: "refused"
             reason: "{{ guard.reason | default('cooldown_active') }}"
-        - stop: "refused: {{ guard.reason | default('cooldown_active') }}"
+        - variables:
+            verdict:
+              ok: false
+              reason: "{{ guard.reason | default('cooldown_active') }}"
+        - stop: "refused"
+          response_variable: verdict
 
     # 3. A dismissed confirmation is a refusal, and it is recorded (FR-010).
     #    Compared as a string on purpose: `not 'false'` is true in Jinja.
@@ -412,7 +431,12 @@ unlock_front:
             actor: "{{ call_actor }}"
             outcome: "refused"
             reason: "confirmation_declined"
+        - variables:
+            verdict:
+              ok: false
+              reason: "confirmation_requise"
         - stop: "confirmation declined"
+          response_variable: verdict
 
     # Precondition: the button must be reachable before anything is pressed.
     # `unknown` is NOT a failure here: a Ring `button` entity that has never
@@ -432,7 +456,12 @@ unlock_front:
             actor: "{{ call_actor }}"
             outcome: "refused"
             reason: "precondition_lost"
-        - stop: "precondition lost: door button unavailable"
+        - variables:
+            verdict:
+              ok: false
+              reason: "garde_refusee"
+        - stop: "precondition lost"
+          response_variable: verdict
 
     # 4. Press. No retry on failure (FR-016). `continue_on_error` lets the
     #    failure branch below run and record it instead of aborting silently.
@@ -459,7 +488,12 @@ unlock_front:
             actor: "{{ call_actor }}"
             outcome: "failed"
             reason: "button_failed"
+        - variables:
+            verdict:
+              ok: false
+              reason: "garde_refusee"
         - stop: "button press failed"
+          response_variable: verdict
 
     # 5b. Arm the cooldown authority FIRST, then the timer, then record.
     # last_unlock_at is the authority (R7): a timer that fails to start
@@ -490,6 +524,15 @@ unlock_front:
         actor: "{{ call_actor }}"
         outcome: "performed"
         reason: ""
+    # Verdict de succès : `lcd.ouvrir_porte` lit `{ok, reason}` et compte un
+    # script muet comme un ÉCHEC. Sans ce stop, une ouverture réelle serait
+    # rapportée comme échouée à v2.
+    - variables:
+        verdict:
+          ok: true
+          reason: ""
+    - stop: "opened"
+      response_variable: verdict
 
 # -------------------------------------------------------------------------
 # T100 — stable entry point for LCD.
@@ -527,7 +570,13 @@ lcd_ouvrir_porte:
         call_porte: "{{ porte | default('front', true) }}"
         call_logement: "{{ logement_id | default('', true) }}"
         call_actor: "{{ actor | default('', true) }}"
-        call_source: "{{ 'auto' if source | default('manuel', true) == 'automation' else 'manual' }}"
+        # Le script est appelé avec « manuel » (LCD) ou « manual » (interne).
+        # Normaliser en « manual » : la condition de confirmation compare à
+        # cette valeur, et « manuel » la rendait toujours fausse — le refus
+        # sans confirmation ne s'exécutait donc jamais.
+        call_source: >-
+          {{ 'auto' if source | default('manual', true) in ['automation', 'auto']
+             else 'manual' }}
         call_site: "{{ site_code | default('', true) }}"
         # Objet logique attendu par LCD : logX_ouvrir_<porte>.
         objet_logique: >-
@@ -540,14 +589,17 @@ lcd_ouvrir_porte:
         source: "{{ call_source }}"
         confirmed: true
       response_variable: resultat
+    # `unlock_front` retourne son verdict. On le propage TEL QUEL vers
+    # `lcd.ouvrir_porte`, qui attend `{ok, reason}` : un verdict reconstruit
+    # ici divergerait du vrai, et un `stop` sans verdict est compté comme
+    # échec par l'intégration.
     - variables:
         issue:
+          ok: "{{ resultat.ok is defined and resultat.ok }}"
+          reason: "{{ resultat.reason | default(garde_refusee, true) }}"
           objet: "{{ objet_logique }}"
           porte: "{{ call_porte }}"
           logement: "{{ call_logement }}"
-          outcome: >-
-            {{ 'performed' if (resultat.reason | default('ok')) == 'ok' else 'refused' }}
-          reason: "{{ resultat.reason | default('ok') }}"
     - stop: "LCD door opening evaluated"
       response_variable: issue
 

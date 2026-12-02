@@ -76,6 +76,22 @@ start cannot leave the door unlocked and unguarded.
 
 ---
 
+## Contrat avec `lcd.ouvrir_porte` (intégration LCD)
+
+Le service `lcd.ouvrir_porte` exécute un script et attend de lui un verdict
+`{ok, reason}`. Un script muet est compté comme **échec** : une ouverture
+réussie passerait pour un refus.
+
+- `unlock_front` reçoit `porte`, `logement` (ou `logement_id`), `confirme`
+  (ou `confirmed`) et `source`.
+- Chaque `stop` retourne une variable nommée `verdict`, avec `ok` et `reason`.
+  `reason` vide signifie succès ; sinon le vocabulaire de v2 s'applique
+  (`cooldown_active`, `confirmation_requise`, `garde_refusee`…).
+- `source` accepte `manuel` **et** `manual`. La condition de confirmation
+  compare à `manual` : avant normalisation, `manuel` la rendait toujours
+  fausse et la porte s'ouvrait **sans confirmation**. `ha/tests/test_scripts.py`
+  vérifie les deux noms.
+
 ## Règle de déploiement : la carte de talk ne doit pas contourner le garde-fou
 
 `ring_intercom_talk_ha_card` accepte `tuer_action` = script, button, lock,

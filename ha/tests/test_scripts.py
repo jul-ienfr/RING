@@ -506,6 +506,34 @@ def main() -> int:
            [rec.get("door"), rec.get("logement")], ["front", "log1"])
     expect("Spec 007 la réponse porte l'objet logique",
            (sortie or {}).get("objet"), "log1_ouvrir_front")
+    # Contrat exact de `lcd.ouvrir_porte` : un verdict {ok, reason}. Un script
+    # muet est compté comme ÉCHEC par l'intégration, donc une ouverture
+    # réussie passerait pour un refus à v2.
+    expect("Spec 007 verdict de succès lisible par l'intégration",
+           (sortie or {}).get("ok"), True)
+
+    # La confirmation doit être exigée quel que soit le nom de source employé :
+    # « manuel » (LCD) et « manual » (interne). Cet écart rendait le refus
+    # inopérant et la porte s'ouvrait sans confirmation.
+    for nom_source in ("manuel", "manual"):
+        ha = FakeHA()
+        ha.set("input_boolean.auto_unlock_enabled", "on")
+        verdict = ha.run("unlock_front", {
+            "porte": "front", "logement": "log1",
+            "source": nom_source, "confirme": False,
+        }, Context(""))
+        expect(f"Spec 007 source « {nom_source} » sans confirmation : refus",
+               ((verdict or {}).get("ok"), ha.pressed), (False, 0))
+
+    # Un refus doit aussi porter son verdict, avec un motif du vocabulaire v2.
+    ha = FakeHA()
+    ha.set("input_boolean.front_unlock_confirm", "on")
+    ha.set("input_datetime.front_last_unlock_at", "2026-11-30 09:59:55")
+    sortie = ha.run("lcd_ouvrir_porte",
+                    {"logement_id": "log1", "porte": "front"}, Context(""))
+    expect("Spec 007 verdict de refus avec motif",
+           ((sortie or {}).get("ok"), (sortie or {}).get("reason")),
+           (False, "cooldown_active"))
 
     # Un logement vide ne doit pas produire d'objet logique bancal.
     ha = FakeHA()
