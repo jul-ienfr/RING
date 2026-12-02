@@ -42,7 +42,10 @@ def load_scripts() -> dict:
     text = SCRIPTS.read_text(encoding="utf-8")
     for token, value in TOKEN_IDS.items():
         text = text.replace(token, value)
-    return yaml.safe_load(text)["script"]
+    # Le fichier est un mapping {nom_script: définition} SANS clé racine
+    # `script:` — c'est ce que Home Assistant attend avec
+    # `script: !include_dir_merge_named scripts`.
+    return yaml.safe_load(text)
 
 
 class Stop(Exception):
@@ -224,6 +227,9 @@ class FakeHA:
             self.pressed += 1
         elif service == "notify.persistent_notification":
             self.events.append(("notify", payload))
+        elif service.startswith("rest_command."):
+            # Spec 007 : webhook sortant vers LCD, hors périmètre de ce harnais.
+            self.events.append((service, payload))
         else:
             raise AssertionError(f"unexpected service {service}")
         return None
@@ -330,6 +336,13 @@ def main() -> int:
         else:
             print(f"ok   {name}: {got}")
 
+    # Une clé racine `script:` fait créer par Home Assistant un script nommé
+    # « script » et désactive les neuf vrais scripts. C'est arrivé une fois :
+    # ce contrôle empêche la régression.
+    racine = yaml.safe_load(SCRIPTS.read_text(encoding="utf-8"))
+    expect("fichier de scripts sans clé racine « script »",
+           "script" in racine, False)
+
     def last_record(ha):
         raw = ha.get("input_text.last_unlock_record")
         return json.loads(raw) if raw.startswith("{") else {}
@@ -408,6 +421,8 @@ def main() -> int:
 
     def press_then_drop(service, data, variables, context):
         out = original(service, data, variables, context)
+        if service.startswith("rest_command."):
+            return None  # spec 007 : webhook sortant, hors périmètre du harnais
         if service == "button.press":
             ha.set("button.front_door_open", "unavailable")
         return out
@@ -471,8 +486,39 @@ def main() -> int:
     ha.set("input_boolean.auto_unlock_enabled", "on")
     ha.run("unlock_front", {"source": "manual", "confirmed": True}, Context("user-1"))
     ev = unlock_events(ha)[-1]
+    # Spec 007 : l'événement porte aussi le code logement, pour que LCD sache
+    # quel foyer a ouvert quelle porte.
+    # ------------------------------------------------- spec 007 : entrée LCD
+    # `lcd_ouvrir_porte` est le seul service appelé par l'application LCD. Il
+    # traduit (logement_id, porte) et délègue à unlock_front : une seule
+    # pression, et le logement remonte dans l'audit.
+    ha = FakeHA()
+    ha.set("input_boolean.auto_unlock_enabled", "on")
+    sortie = ha.run(
+        "lcd_ouvrir_porte",
+        {"logement_id": "log1", "porte": "front", "actor": "lcd-app", "source": "manuel"},
+        Context(""),
+    )
+    rec = last_record(ha)
+    expect("Spec 007 lcd_ouvrir_porte ouvre une seule fois",
+           (ha.pressed, rec.get("outcome")), (1, "performed"))
+    expect("Spec 007 le logement remonte dans l'audit",
+           [rec.get("door"), rec.get("logement")], ["front", "log1"])
+    expect("Spec 007 la réponse porte l'objet logique",
+           (sortie or {}).get("objet"), "log1_ouvrir_front")
+
+    # Un logement vide ne doit pas produire d'objet logique bancal.
+    ha = FakeHA()
+    ha.set("input_boolean.auto_unlock_enabled", "on")
+    sortie = ha.run(
+        "lcd_ouvrir_porte", {"porte": "front", "source": "manuel"}, Context("")
+    )
+    expect("Spec 007 sans logement : objet vide, ouverture quand même",
+           ((sortie or {}).get("objet"), ha.pressed), ("", 1))
+
     expect("FR-012 event carries every field",
-           sorted(ev.keys()), ["actor", "at", "door", "outcome", "reason", "source"])
+           sorted(ev.keys()),
+           ["actor", "at", "door", "logement", "outcome", "reason", "source"])
 
     print(f"\n{checks - failures}/{checks} script scenarios passed")
     return 1 if failures else 0

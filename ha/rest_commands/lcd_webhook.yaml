@@ -1,0 +1,32 @@
+# Ring Intercom — rest_command vers LCD (spec 007, T103)
+#
+# Charge avec :
+#   rest_command: !include_dir_merge_named rest_commands
+#
+# LIMITE CONNUE — la signature HMAC exige le secret DANS un template, or
+# Home Assistant ne permet pas `!secret` à l'intérieur d'un template Jinja.
+# Trois options, à trancher à l'installation :
+#
+#   A. (recommandée) La box appelle LCD sans signature, mais depuis le réseau
+#      privé uniquement, et LCD n'accepte `/api/ha/evenements` que depuis
+#      l'adresse de la box (liste blanche IP). Le secret n'est alors pas requis.
+#
+#   B. Un petit script Python `command_line` sur la box calcule la signature
+#      (secret lu depuis `secrets.yaml` par l'environnement) et fait le POST.
+#      Vrai HMAC, un process par événement.
+#
+#   C. Poser le secret dans un `input_text` au démarrage : il devient lisible
+#      dans l'UI et dans l'historique. À éviter.
+#
+# Ce fichier implémente A : il envoie le corps, sans signature. La route LCD
+# refuse tant que `HA_WEBHOOK_SECRET` n'est pas posé ; le mode B est le chemin
+# pour l'activer.
+
+lcd_porte_evenement:
+  url: !secret lcd_webhook_url
+  method: POST
+  timeout: 5
+  content_type: "application/json"
+  headers:
+    X-LCD-Timestamp: "{{ maintenant }}"
+  payload: "{{ corps }}"

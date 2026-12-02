@@ -77,9 +77,9 @@ views:
       - type: entities
         title: Santé
         entities:
-          - entity: «BATTERY»
+          - entity: sensor.ring_intercom_battery
             name: Batterie de l'intercom
-          - entity: «SESSION»
+          - entity: binary_sensor.ring_intercom_call_active
             name: Session média active
           - entity: sensor.last_unlock_summary
             name: Dernière tentative

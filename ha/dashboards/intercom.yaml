@@ -43,7 +43,7 @@ views:
             name: Dernière tentative d'ouverture
           - entity: timer.front_unlock_cooldown
             name: Délai entre deux ouvertures
-          - entity: «BATTERY»
+          - entity: sensor.ring_intercom_battery
             name: Batterie de l'intercom
 
       # ---------------------------------------------------------------------

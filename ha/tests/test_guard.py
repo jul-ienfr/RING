@@ -78,7 +78,7 @@ def make_env(state: States, now: dt.datetime) -> Environment:
 def evaluate(env: Environment, door: str = "front", mode: str = "auto") -> str:
     """Render the policy template exactly as HA would and return its reason."""
     doc = yaml.safe_load(SCRIPT.read_text(encoding="utf-8"))
-    seq = doc["script"]["unlock_evaluate"]["sequence"]
+    seq = doc["unlock_evaluate"]["sequence"]
     template = next(s for s in seq if "variables" in s)["variables"]["guard"]["reason"]
     return env.from_string(str(template)).render(door=door, mode=mode).strip()
 

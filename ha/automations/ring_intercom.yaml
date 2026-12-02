@@ -46,7 +46,7 @@ automation:
       # lives in `condition`, so a second ring in a burst is still seen and can
       # be recorded as `duplicate_collapsed` rather than dropped (R6).
       - platform: state
-        entity_id: «RING_EVENT»
+        entity_id: event.ring_intercom_ding
     condition:
       # A `ding`-family event type is a visitor ringing. The integration emits
       # other event types (motion, door opened) on the same entity.
@@ -95,7 +95,7 @@ automation:
     mode: single
     trigger:
       - platform: state
-        entity_id: «SESSION»
+        entity_id: binary_sensor.ring_intercom_call_active
         from: "off"
         to: "on"
     action:
@@ -122,13 +122,13 @@ automation:
         minutes: "/15"
     variables:
       credential_ok: >-
-        {{ states('«BATTERY»') not in ['unavailable', 'unknown', 'none'] }}
+        {{ states('sensor.ring_intercom_battery') not in ['unavailable', 'unknown', 'none'] }}
       battery_level: >-
-        {{ states('«BATTERY»') | float(-1) }}
+        {{ states('sensor.ring_intercom_battery') | float(-1) }}
       battery_low: >-
         {{ battery_level >= 0 and battery_level <= 20 }}
       media_up: >-
-        {{ states('«SESSION»') not in ['unavailable', 'unknown'] }}
+        {{ states('binary_sensor.ring_intercom_call_active') not in ['unavailable', 'unknown'] }}
     condition:
       - condition: or
         conditions:

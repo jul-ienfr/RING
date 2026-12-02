@@ -27,6 +27,13 @@ script: !include_dir_merge_named scripts
 (`homeassistant:` and `script:` blocks merge with any existing ones — an install that
 already has a `packages:` list adds the directory form, not a second key.)
 
+`scripts/unlock_guarded.yaml` is already a `{script name: definition}` mapping,
+**without** a top-level `script:` key. That is what
+`!include_dir_merge_named` expects. A top-level `script:` key would make Home
+Assistant create one script literally named `script` and disable every real
+script with `not a valid option`. Verified on a real Home Assistant instance;
+`ha/tests/test_scripts.py` fails loudly if the key comes back.
+
 ---
 
 ## Install substitutions to resolve once (quickstart Q-03)
@@ -68,6 +75,24 @@ A timer that expired while Home Assistant was down cannot hide a pre-restart unl
 start cannot leave the door unlocked and unguarded.
 
 ---
+
+## Règle de déploiement : la carte de talk ne doit pas contourner le garde-fou
+
+`ring_intercom_talk_ha_card` accepte `tuer_action` = script, button, lock,
+switch ou n'importe quel domaine.service. C'est une **seconde porte
+d'ouverture**, à côté de `script.unlock_front` : configurée sur un `button.*`
+Ring brut, elle saute le cooldown, le kill-switch et l'audit que ce dépôt met
+en place.
+
+Règle, non négociable au déploiement :
+
+```yaml
+tuer_action: script.lcd_ouvrir_porte   # ou script.unlock_front
+```
+
+Jamais `button.*`, `lock.*`, `switch.*`. La carte ne peut pas l'imposer ; une
+revue d'installation le doit. Contrat côté LCD :
+`specs/007-intercom-ring-lcd/contracts/ouverture.contract.md`.
 
 ## Assumptions the code cannot verify
 
